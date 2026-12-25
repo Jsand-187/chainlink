@@ -750,7 +750,7 @@ jobs:
   clean:
     name: Clean Go Tidy & Generate
     if: ${{ github.actor != 'dependabot[bot]' }}
-    runs-on: ubuntu22.04-8cores-32GB
+    runs-on: ubuntu-latest
     defaults:
       run:
         shell: bash
