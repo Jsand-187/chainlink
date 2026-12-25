@@ -83,7 +83,6 @@ jobs:
               - '!core/scripts/cre/environment/examples/workflows/**'
             all:
               - '**'
-
       - name: Decide which tests to run (rollout-only)
         # To validate that this properly tests, we will run this beside the dorny/paths-filter actions
         # before using its output to actually gate any jobs.
@@ -142,7 +141,6 @@ jobs:
               inclusion-sets: [ go-files, core-files, all-test-files, workflow-files ]
               paths:
                 - "tools/bin/go_core_tests_integration"
-
       - name: Changed modules
         id: changed-modules
         uses: smartcontractkit/.github/actions/changed-modules-go@changed-modules-go/v1
@@ -160,7 +158,7 @@ jobs:
 
   golangci:
     name: GolangCI Lint
-    needs: [filter, run-frequency]
+    needs: [filter]
     # We don't directly merge dependabot PRs to not waste the resources.
     if:
       ${{ needs.filter.outputs.affected-modules != '[]' && github.event_name !=
@@ -171,16 +169,12 @@ jobs:
       contents: read
       # For golangci-lint-action's `only-new-issues` option.
       pull-requests: read
-    runs-on: runs-on=${{ github.run_id }}-${{ strategy.job-index
-      }}/cpu=16/ram=32/family=c8g+c9g/spot=co/image=ubuntu24-full-arm64/extras=s3-cache
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         modules: ${{ fromJson(needs.filter.outputs.affected-modules) }}
     steps:
-      - name: Enable S3 Cache for Self-Hosted Runners
-        uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc # v2.2.0
-
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -198,26 +192,229 @@ jobs:
           # so restrict checkpoint writes to push events where the matrix is the push diff.
           build-cache-write: ${{ github.event_name == 'push' && 'default-branch-only' || 'never' }}
 
-      - name: Debug Slack message
-        if: always()
-        env:
-          SLACK_TEXT: ":red-warn: golangci-lint: module `${{ matrix.modules }}` has ${{ steps.golang-lint.outputs.golang-report-issue-count }} issues across ${{ steps.golang-lint.outputs.golang-report-file-count }} files\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/job/${{ job.check_run_id }}|View Run> - <${{ steps.golang-lint.outputs.golang-report-artifact-url }}|Download Report>\n*By severity*: ${{ steps.golang-lint.outputs.golang-report-per-severity-count }}\n*By linter*: ${{ steps.golang-lint.outputs.golang-report-per-source-count }}"
-        run: |
-          echo "Would send Slack message (send-if = failure && critical>0 && weekday):"
-          echo "channel=${{ secrets.SLACK_TEAM_CORE_CHANNEL_ID}}"
-          echo "text=${SLACK_TEXT}"
-
-      - name: Notify Slack
-        if: ${{ failure() && steps.golang-lint.outputs.golang-report-critical-issue-count > 0 && needs.run-frequency.outputs.one-per-weekday-frequency == 'true' }}
-        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
-        with:
-          method: chat.postMessage
-          token: ${{ secrets.QA_SLACK_API_KEY }}
-          payload: |
-            channel: ${{ secrets.SLACK_TEAM_CORE_CHANNEL_ID}}
-            text: ":red-warn: golangci-lint: module `${{ matrix.modules }}` has ${{ steps.golang-lint.outputs.golang-report-issue-count }} issues across ${{ steps.golang-lint.outputs.golang-report-file-count }} files\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/job/${{ job.check_run_id }}|View Run> - <${{ steps.golang-lint.outputs.golang-report-artifact-url }}|Download Report>\n*By severity*: ${{ steps.golang-lint.outputs.golang-report-per-severity-count }}\n*By linter*: ${{ steps.golang-lint.outputs.golang-report-per-source-count }}"
-
   # Fails if any golangci-lint matrix jobs fails and silently succeeds otherwise
+  # Consolidates golangci-lint matrix job results under one required `lint` check
+  # Inclusive check: all (new) modules are analyzed, but no need to enable "required" checks for each one
+  golangci-matrix-results-validation:
+    name: lint
+    if: ${{ always() }}
+    needs: [filter, golangci]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Golangci-lint Matrix Results
+        env:
+          GOLANGCI_RESULT: ${{ needs.golangci.result }}
+          ALLOW_FAILURE:
+            ${{ contains(join(github.event.pull_request.labels.*.name, ' '),
+            'allow-lint-issues') }}
+          SKIPPED: ${{ needs.filter.outputs.affected-modules == '[]' }}
+        run: |
+          if [[ "${GOLANGCI_RESULT}" == "success" ]]; then
+            echo "All 'GolangCI Lint' matrix jobs succeeded."
+            exit 0
+          fi
+
+          if [[ "${GOLANGCI_RESULT}" == "skipped" || "${SKIPPED}" == "true" ]]; then
+            echo "'GolangCI Lint' jobs were skipped."
+            exit 0
+          fi
+
+          if [[ "${ALLOW_FAILURE}" == "true" ]]; then
+            echo "Some 'GolangCI Lint' matrix jobs failed, but failures are allowed due to 'allow-lint-issues' label."
+            exit 0
+          fi
+
+          if [[ "${GOLANGCI_RESULT}" == "cancelled" ]]; then
+            echo "'GolangCI Lint' jobs were cancelled."
+            exit 1
+          fi
+
+          if [[ "${GOLANGCI_RESULT}" == "failure" ]]; then
+            echo "'GolangCI Lint' matrix jobs had failures."
+            exit 1
+          fi
+
+  # Heavy core test job — disabled for forks because it requires 48-core / 96 GB
+  # self-hosted runners. Re-enable (remove `if: false` and restore `runs-on` values)
+  # if you provision matching infrastructure.
+  core:
+    if: false
+    env:
+      # We explicitly have this env var not be "CL_DATABASE_URL" to avoid having it be used by core related tests
+      # when they should not be using it, while still allowing us to DRY up the setup
+      DB_URL: postgresql://postgres:postgres@localhost:5432/chainlink_test?sslmode=disable
+    strategy:
+      fail-fast: false
+      matrix:
+        type:
+          - cmd: go_core_tests
+            os: ubuntu-latest
+            should-run: ${{ needs.filter.outputs.should-run-core-tests }}
+            trunk-auto-quarantine: "true"
+            go-mod-directory: ""
+            setup-solana: "false"
+            setup-aptos: "false"
+            setup-sui: "false"
+            install-loopps: "false"
+            build-cache-write: always
+
+          - cmd: go_core_tests_integration
+            os: ubuntu-latest
+            should-run: ${{ needs.filter.outputs.should-run-core-tests }}
+            trunk-auto-quarantine: "true"
+            setup-solana: "true"
+            install-loopps: "true"
+            go-mod-directory: ""
+            setup-aptos: "false"
+            setup-sui: "false"
+            build-cache-write: always
+
+          - cmd: go_core_fuzz
+            os: ubuntu-latest
+            should-run: ${{ needs.filter.outputs.should-run-core-tests }}
+            trunk-auto-quarantine: "false"
+            go-mod-directory: ""
+            setup-solana: "false"
+            setup-aptos: "false"
+            setup-sui: "false"
+            install-loopps: "false"
+            build-cache-version: go_core_tests
+            build-cache-write: never
+
+          - cmd: go_core_race_tests
+            os: ubuntu-latest
+            should-run: ${{ needs.filter.outputs.should-run-core-tests }}
+            trunk-auto-quarantine: "false"
+            go-mod-directory: ""
+            setup-solana: "false"
+            setup-aptos: "false"
+            setup-sui: "false"
+            install-loopps: "false"
+            build-cache-version: go_core_race_tests
+            build-cache-write: always
+
+    name: Core Tests (${{ matrix.type.cmd }}) # Be careful modifying the job name, as it is used to fetch the job URL
+    # We don't directly merge dependabot PRs, so let's not waste the resources
+    if: ${{ github.actor != 'dependabot[bot]' }}
+    needs: [filter]
+    timeout-minutes: 60
+    # Use ubuntu-latest for jobs that will be skipped
+    runs-on: ${{ matrix.type.should-run == 'true' && matrix.type.os ||
+      'ubuntu-latest' }}
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout the repo
+        if: ${{ matrix.type.should-run == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Setup Go
+        if: ${{ matrix.type.should-run == 'true' }}
+        uses: ./.github/actions/setup-go
+        with:
+          build-cache-version: ${{ matrix.type.build-cache-version || matrix.type.cmd }}
+          build-cache-write: ${{ matrix.type.build-cache-write }}
+          go-version-file: ${{ matrix.type.go-mod-directory }}go.mod
+          go-module-file: ${{ matrix.type.go-mod-directory }}go.sum
+
+      - name: Compute WASM cache key
+        if: ${{ matrix.type.should-run == 'true' }}
+        id: wasm-key
+        shell: bash
+        run: |
+          echo "key=${{ runner.os }}-${{ runner.arch }}-wasmcache-${{ hashFiles('go.mod', 'go.sum', 'core/internal/testutils/wasmtest/**', 'core/capabilities/compute/**', 'core/services/workflows/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore WASM test binaries cache
+        if: ${{ matrix.type.should-run == 'true' }}
+        id: wasm-cache-restore
+        uses: actions/cache/restore@v6
+        with:
+          path: .wasm-cache/
+          key: ${{ steps.wasm-key.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-wasmcache-
+
+      - name: Setup Solana
+        if:
+          ${{ matrix.type.should-run == 'true' && matrix.type.setup-solana == 'true'
+          }}
+        uses: ./.github/actions/setup-solana
+
+      - name: Setup Aptos
+        if: ${{ matrix.type.should-run == 'true' && matrix.type.setup-aptos == 'true' }}
+        uses: ./.github/actions/setup-aptos
+
+      - name: Setup Sui CLI v1.72.2
+        if: ${{ matrix.type.should-run == 'true' && matrix.type.setup-sui == 'true' }}
+        uses: ./.github/actions/setup-sui
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          version: mainnet-v1.72.2
+
+      - name: Setup Postgres
+        if: ${{ matrix.type.should-run == 'true' }}
+        uses: smartcontractkit/.github/actions/setup-postgres@setup-postgres/v1
+        with:
+          tmpfs: "true"
+          image-tag: "16-alpine"
+          postgres-options: "-c max_connections=1000 -c shared_buffers=2GB -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c client_min_messages=warning" # Turn off some prod-protections to make postgres go brrr. https://github.com/peterldowns/pgtestdb#how-do-i-make-it-go-faster
+
+      - name: Touching core/web/assets/index.html
+        if: ${{ matrix.type.should-run == 'true' }}
+        run: mkdir -p core/web/assets && touch core/web/assets/index.html
+
+      - name: Download Go vendor packages
+        if: ${{ matrix.type.should-run == 'true' }}
+        run: go mod download
+
+      - name: Setup DB
+        if: ${{ matrix.type.should-run == 'true' }}
+        run: go run ./core/store/cmd/preparetest
+        env:
+          CL_DATABASE_URL: ${{ env.DB_URL }}
+
+      - name: Install LOOP Plugins
+        if:
+          ${{ matrix.type.should-run == 'true' && matrix.type.install-loopps == 'true'
+          }}
+        uses: ./.github/actions/setup-loop-plugins
+
+      - name: Increase Timeouts for Fuzz/Race
+        # Increase timeouts for scheduled runs only
+        if: ${{ github.event.schedule != '' && matrix.type.should-run == 'true' }}
+        run: |
+          echo "TIMEOUT=10m" >> "$GITHUB_ENV"
+          echo "COUNT=50" >> "$GITHUB_ENV"
+          echo "FUZZ_TIMEOUT_MINUTES=10" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        if: ${{ matrix.type.should-run == 'true' }}
+        timeout-minutes: 50
+        continue-on-error: ${{ matrix.type.trunk-auto-quarantine == 'true' }}
+        id: run-tests
+        shell: bash
+        env:
+          CL_DATABASE_URL: ${{ env.DB_URL }}
+          OUTPUT_FILE: ./output.txt
+          PRODUCE_JUNIT_XML: ${{ matrix.type.trunk-auto-quarantine }}
+          TRUNK_AUTO_QUARANTINE: ${{ matrix.type.trunk-auto-quarantine }}
+          RUN_QUARANTINED_TESTS: "true" # always run quarantined tests in CI
+          JUNIT_FILE: ${{ github.workspace }}/junit.xml
+        run: |
+          GODEBUG=goindex=0 ./tools/bin/${{ matrix.type.cmd }} ./...
+          # See: https://github.com/golang/go/issues/69179
+
+      - name: Save WASM test binaries cache
+        if: ${{ matrix.type.should-run == 'true' && matrix.type.cmd == 'go_core_tests' && steps.wasm-cache-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .wasm-cache/
+          key: ${{ steps.wasm-key.outputs.key }}lint matrix jobs fails and silently succeeds otherwise
   # Consolidates golangci-lint matrix job results under one required `lint` check
   # Inclusive check: all (new) modules are analyzed, but no need to enable "required" checks for each one
   golangci-matrix-results-validation:
